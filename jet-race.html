@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Sky Jet Race</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #080c22; overflow: hidden;
+               touch-action: none; user-select: none; -webkit-user-select: none; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ------------------------------------------------------------ setup
+const W = 400, H = 700, VPY = H * 0.30;          // logical size and camera vanishing point
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+cv.width = W; cv.height = H;
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = (W * s) + "px";
+  cv.style.height = (H * s) + "px";
+}
+addEventListener("resize", fit); fit();
+
+const LEVELS = [
+  { name: "Easy",   speed: 3.2, spawn: 60, ramp: 0.05 },
+  { name: "Medium", speed: 4.4, spawn: 46, ramp: 0.08 },
+  { name: "Hard",   speed: 5.6, spawn: 36, ramp: 0.12 },
+];
+const PALETTE = [[220,70,70],[230,140,50],[70,170,230],[150,90,220],
+                 [60,190,120],[235,200,70],[220,90,160]];
+
+// ------------------------------------------------------------ helpers
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const ri = ([a, b]) => Math.floor(a + Math.random() * (b - a + 1));
+const shade = (c, f) => `rgb(${c.map(v => Math.max(0, Math.min(255, Math.round(v * f)))).join(",")})`;
+const fmt = s => { s = Math.floor(s); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
+const hit = (x, y, r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+
+function txt(s, x, y, size, color, align = "center") {
+  ctx.font = `bold ${size}px Arial, sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillText(s, x + 2, y + 2);
+  ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function btn(label, r, hi) {
+  ctx.fillStyle = hi ? "rgba(255,215,0,0.92)" : "rgba(255,255,255,0.14)";
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  ctx.strokeStyle = hi ? "#fff" : "rgba(255,255,255,0.5)"; ctx.lineWidth = 2;
+  ctx.strokeRect(r.x, r.y, r.w, r.h);
+  txt(label, r.x + r.w / 2, r.y + r.h / 2, 20, hi ? "#111" : "#fff");
+}
+
+// ------------------------------------------------------------ records (saved in browser)
+function loadRecords() {
+  let d = {};
+  try { d = JSON.parse(localStorage.getItem("skyJetRecords")) || {}; } catch (e) {}
+  LEVELS.forEach(l => { d[l.name] = d[l.name] || { score: 0, time: 0 }; });
+  return d;
+}
+function saveRecords() {
+  try { localStorage.setItem("skyJetRecords", JSON.stringify(records)); } catch (e) {}
+}
+let records = loadRecords();
+
+// ------------------------------------------------------------ audio (generated in code)
+let AC = null, master, musicBus, engGain, noiseBuf, muted = false;
+function initAudio() {
+  if (AC) { if (AC.state !== "running") AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+  } catch (e) { return; }
+  master = AC.createGain(); master.gain.value = 0.6; master.connect(AC.destination);
+  musicBus = AC.createGain(); musicBus.gain.value = 0.45; musicBus.connect(master);
+
+  // engine hum
+  const eng = AC.createOscillator(); eng.type = "sawtooth"; eng.frequency.value = 55;
+  const lp = AC.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 400;
+  engGain = AC.createGain(); engGain.gain.value = 0;
+  eng.connect(lp); lp.connect(engGain); engGain.connect(master); eng.start();
+
+  // short noise buffer for hi-hats
+  noiseBuf = AC.createBuffer(1, AC.sampleRate * 0.05, AC.sampleRate);
+  const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+
+  startMusic();
+}
+function blip(f, t, d, type, vol, bus) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.value = f;
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + d);
+  o.connect(g); g.connect(bus || musicBus);
+  o.start(t); o.stop(t + d + 0.03);
+}
+// looping chiptune: 4 chords x 8 eighth notes
+const CHORDS = [
+  [110.00, [220.00, 261.63, 329.63]],
+  [87.31,  [174.61, 220.00, 261.63]],
+  [130.81, [261.63, 329.63, 392.00]],
+  [98.00,  [196.00, 246.94, 293.66]],
+];
+const PATTERN = [0, 1, 2, 1, 0, 1, 2, 2];
+let musicStep = 0, nextNoteTime = 0;
+function startMusic() {
+  nextNoteTime = AC.currentTime + 0.1;
+  setInterval(scheduleMusic, 50);
+}
+function scheduleMusic() {
+  if (!AC) return;
+  while (nextNoteTime < AC.currentTime + 0.3) {
+    const s = musicStep % 32;
+    const [bass, notes] = CHORDS[Math.floor(s / 8)];
+    const note = notes[PATTERN[s % 8]] * (s % 4 === 3 ? 2 : 1);
+    blip(note, nextNoteTime, 0.17, "square", 0.05);
+    if (s % 2 === 0) blip(bass, nextNoteTime, 0.3, "triangle", 0.18);
+    if (s % 4 === 2) {
+      const src = AC.createBufferSource(), g = AC.createGain();
+      src.buffer = noiseBuf; g.gain.value = 0.07;
+      src.connect(g); g.connect(musicBus); src.start(nextNoteTime);
+    }
+    nextNoteTime += 0.19; musicStep++;
+  }
+}
+function sfxCoin() {
+  if (!AC || muted) return;
+  const t = AC.currentTime;
+  blip(880, t, 0.08, "square", 0.15, master);
+  blip(1320, t + 0.08, 0.14, "square", 0.15, master);
+}
+function sfxCrash() {
+  if (!AC || muted) return;
+  const t = AC.currentTime, len = Math.floor(AC.sampleRate * 0.9);
+  const buf = AC.createBuffer(1, len, AC.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
+  const src = AC.createBufferSource(), ng = AC.createGain();
+  src.buffer = buf; ng.gain.value = 0.8; src.connect(ng); ng.connect(master); src.start(t);
+  const o = AC.createOscillator(), og = AC.createGain();
+  o.type = "sawtooth";
+  o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(30, t + 0.9);
+  og.gain.setValueAtTime(0.5, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.9);
+  o.connect(og); og.connect(master); o.start(t); o.stop(t + 0.95);
+}
+function setMuted(m) {
+  muted = m;
+  if (master) master.gain.value = m ? 0 : 0.6;
+}
+
+// ------------------------------------------------------------ input
+const keys = {};
+let touch = { steer: null, boost: false, brake: false };
+const pointers = {};
+
+addEventListener("keydown", e => {
+  keys[e.code] = true;
+  initAudio();
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) e.preventDefault();
+  onKey(e.code);
+});
+addEventListener("keyup", e => { keys[e.code] = false; });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && state === "playing") state = "paused";
+});
+
+function canvasPos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener("pointerdown", e => {
+  e.preventDefault();
+  initAudio();
+  const p = canvasPos(e);
+  pointers[e.pointerId] = p;
+  handleTap(p.x, p.y);
+});
+cv.addEventListener("pointermove", e => {
+  if (pointers[e.pointerId]) pointers[e.pointerId] = canvasPos(e);
+});
+const release = e => { delete pointers[e.pointerId]; };
+cv.addEventListener("pointerup", release);
+cv.addEventListener("pointercancel", release);
+cv.addEventListener("pointerleave", release);
+
+function readTouch() {
+  touch = { steer: null, boost: false, brake: false };
+  if (state !== "playing") return;
+  for (const id in pointers) {
+    const p = pointers[id];
+    if (p.y > H - 110) {
+      if (p.x > W / 2) touch.boost = true; else touch.brake = true;
+    } else {
+      touch.steer = p.x;
+    }
+  }
+}
+
+// button areas (logical coordinates)
+const PAUSE_BTN = { x: W - 50, y: 10, w: 38, h: 38 };
+const RESUME_BTN = { x: W / 2 - 140, y: 320, w: 280, h: 54 };
+const PMENU_BTN = { x: W / 2 - 140, y: 390, w: 280, h: 54 };
+const RETRY_BTN = { x: W / 2 - 140, y: 420, w: 280, h: 54 };
+const OMENU_BTN = { x: W / 2 - 140, y: 490, w: 280, h: 54 };
+const SOUND_BTN = { x: W / 2 - 140, y: 450, w: 280, h: 44 };
+const LEVEL_BTNS = LEVELS.map((l, i) => ({ x: W / 2 - 140, y: 230 + i * 70, w: 280, h: 54 }));
+
+function handleTap(x, y) {
+  if (state === "menu") {
+    LEVEL_BTNS.forEach((r, i) => { if (hit(x, y, r)) { menuIndex = i; startGame(LEVELS[i]); } });
+    if (hit(x, y, SOUND_BTN)) setMuted(!muted);
+  } else if (state === "playing") {
+    if (hit(x, y, PAUSE_BTN)) { state = "paused"; }
+  } else if (state === "paused") {
+    if (hit(x, y, RESUME_BTN)) state = "playing";
+    else if (hit(x, y, PMENU_BTN)) state = "menu";
+  } else if (state === "over" && overTimer > 30) {
+    if (hit(x, y, RETRY_BTN)) startGame(level);
+    else if (hit(x, y, OMENU_BTN)) state = "menu";
+  }
+}
+
+function onKey(code) {
+  if (code === "KeyM") setMuted(!muted);
+  if (state === "menu") {
+    if (code === "ArrowUp") menuIndex = (menuIndex + LEVELS.length - 1) % LEVELS.length;
+    else if (code === "ArrowDown") menuIndex = (menuIndex + 1) % LEVELS.length;
+    else if (code === "Enter" || code === "Space") startGame(LEVELS[menuIndex]);
+  } else if (state === "playing") {
+    if (code === "KeyP") state = "paused";
+    else if (code === "Escape") state = "menu";
+  } else if (state === "paused") {
+    if (code === "KeyP" || code === "Enter") state = "playing";
+    else if (code === "Escape") state = "menu";
+  } else if (state === "over" && overTimer > 30) {
+    if (["Enter", "Space", "KeyR"].includes(code)) startGame(level);
+    else if (code === "Escape") state = "menu";
+  }
+}
+
+// ------------------------------------------------------------ game state
+let state = "menu", menuIndex = 0, level = LEVELS[0];
+let jetX, jetY, jetVX, frames, distance, coinCount, speed, boosting;
+let newScore, newTime, overTimer;
+let blocks = [], coins = [], particles = [];
+const stars = Array.from({ length: 80 }, () => ({
+  x: Math.random() * W, y: Math.random() * H, s: 1 + Math.floor(Math.random() * 3)
+}));
+
+function resetRun() {
+  jetX = W / 2; jetY = H - 130; jetVX = 0;
+  frames = 0; distance = 0; coinCount = 0; speed = level.speed;
+  boosting = false; newScore = newTime = false;
+  blocks = []; coins = []; particles = [];
+}
+function startGame(lvl) {
+  level = lvl; resetRun(); state = "playing";
+}
+const elapsed = () => frames / 60;
+const score = () => Math.floor(distance / 10) + coinCount * 50;
+
+// ------------------------------------------------------------ 3D block
+class Block {
+  constructor(el) {
+    this.shape = pick(["box", "slab", "pillar", "pyramid", "drum"]);
+    const R = {
+      box: [[40, 100], [40, 100], [30, 80]],
+      slab: [[120, 190], [24, 40], [20, 40]],
+      pillar: [[26, 44], [26, 44], [100, 150]],
+      pyramid: [[55, 100], [55, 100], [60, 100]],
+      drum: [[44, 88], [44, 88], [40, 100]],
+    }[this.shape];
+    this.w = ri(R[0]); this.d = ri(R[1]); this.h = ri(R[2]);
+    this.x = Math.random() * (W - this.w - 16) + this.w / 2 + 8;
+    this.y = -160;
+    this.vx = 0;
+    if (el > 25 && Math.random() < Math.min(0.5, (el - 25) / 120)) {
+      this.vx = (Math.random() < 0.5 ? -1 : 1) * (0.8 + Math.random() * 1.4);
+    }
+    this.color = pick(PALETTE);
+  }
+  update(sp) {
+    this.y += sp; this.x += this.vx;
+    if (this.x - this.w / 2 < 4 || this.x + this.w / 2 > W - 4) this.vx = -this.vx;
+  }
+  box() {
+    return { l: this.x - this.w * 0.4, r: this.x + this.w * 0.4,
+             t: this.y - this.d * 0.4, b: this.y + this.d * 0.4 };
+  }
+  draw() {
+    const k = this.h / 260, x = this.x, y = this.y;
+    const ox = (x - W / 2) * k, oy = (y - VPY) * k;
+    const om = Math.hypot(ox, oy) || 1;
+    // ground shadow
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath(); ctx.ellipse(x + 8, y + 10, this.w / 2, this.d / 2, 0, 0, Math.PI * 2); ctx.fill();
+
+    if (this.shape === "drum") {
+      const rx = this.w / 2, ry = this.d / 2;
+      ctx.beginPath();
+      for (let a = 0; a <= Math.PI; a += 0.1) ctx.lineTo(x + rx * Math.cos(a), y + ry * Math.sin(a));
+      for (let a = Math.PI; a >= 0; a -= 0.1) ctx.lineTo(x + ox + rx * Math.cos(a), y + oy + ry * Math.sin(a));
+      ctx.closePath();
+      ctx.fillStyle = shade(this.color, 0.6); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(x + ox, y + oy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fillStyle = shade(this.color, 1.15); ctx.fill();
+      ctx.strokeStyle = shade(this.color, 1.4); ctx.lineWidth = 2; ctx.stroke();
+      return;
+    }
+
+    const hw = this.w / 2, hd = this.d / 2;
+    const base = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([a, b]) => [x + a, y + b]);
+
+    if (this.shape === "pyramid") {
+      const ax = x + ox, ay = y + oy;
+      for (let i = 0; i < 4; i++) {
+        const p = base[i], q = base[(i + 1) % 4];
+        const nx = (p[0] + q[0]) / 2 - x, ny = (p[1] + q[1]) / 2 - y;
+        const ln = Math.hypot(nx, ny) || 1;
+        if (((nx / ln) * ox + (ny / ln) * oy) / om > 0.2) continue;
+        const light = Math.max(0, -(nx / ln * 0.5 + ny / ln * 0.8));
+        ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.lineTo(ax, ay); ctx.closePath();
+        ctx.fillStyle = shade(this.color, 0.4 + 0.45 * light); ctx.fill();
+        ctx.strokeStyle = shade(this.color, 0.6); ctx.lineWidth = 1; ctx.stroke();
+      }
+      return;
+    }
+
+    const top = base.map(([a, b]) => [a + ox, b + oy]);
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      const nx = (base[i][0] + base[j][0]) / 2 - x, ny = (base[i][1] + base[j][1]) / 2 - y;
+      const ln = Math.hypot(nx, ny) || 1;
+      if (((nx / ln) * ox + (ny / ln) * oy) / om > 0.2) continue;
+      const light = Math.max(0, -(nx / ln * 0.5 + ny / ln * 0.8));
+      ctx.beginPath();
+      ctx.moveTo(base[i][0], base[i][1]); ctx.lineTo(base[j][0], base[j][1]);
+      ctx.lineTo(top[j][0], top[j][1]); ctx.lineTo(top[i][0], top[i][1]); ctx.closePath();
+      ctx.fillStyle = shade(this.color, 0.4 + 0.45 * light); ctx.fill();
+      ctx.strokeStyle = shade(this.color, 0.6); ctx.lineWidth = 1; ctx.stroke();
+    }
+    ctx.beginPath();
+    top.forEach(([a, b], i) => i ? ctx.lineTo(a, b) : ctx.moveTo(a, b));
+    ctx.closePath();
+    ctx.fillStyle = shade(this.color, 1.15); ctx.fill();
+    ctx.strokeStyle = shade(this.color, 1.4); ctx.lineWidth = 2; ctx.stroke();
+  }
+}
+
+// ------------------------------------------------------------ jet (drawn with paths)
+function drawJet() {
+  ctx.save();
+  ctx.translate(jetX, jetY);
+  ctx.rotate(jetVX * 0.02);
+
+  // afterburner flame
+  const len = 14 + Math.random() * 8 + (boosting ? 26 : 0);
+  [["#ff5a14", 1], ["#ffaa28", 0.7], ["#fff4c8", 0.4]].forEach(([c, k]) => {
+    ctx.fillStyle = c;
+    ctx.beginPath();
+    ctx.moveTo(-7 * k, 26); ctx.lineTo(7 * k, 26);
+    ctx.lineTo(0, 26 + len * (0.5 + k * 0.5) + 6);
+    ctx.closePath(); ctx.fill();
+  });
+  // tail fins
+  ctx.fillStyle = "#4a5470";
+  ctx.beginPath(); ctx.moveTo(-5, 20); ctx.lineTo(-13, 38); ctx.lineTo(-5, 33); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(5, 20); ctx.lineTo(13, 38); ctx.lineTo(5, 33); ctx.closePath(); ctx.fill();
+  // delta wings (left darker, right lighter for shading)
+  ctx.fillStyle = "#8590a8";
+  ctx.beginPath(); ctx.moveTo(-5, -4); ctx.lineTo(-31, 30); ctx.lineTo(-22, 35); ctx.lineTo(-5, 22); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#b4bfd6";
+  ctx.beginPath(); ctx.moveTo(5, -4); ctx.lineTo(31, 30); ctx.lineTo(22, 35); ctx.lineTo(5, 22); ctx.closePath(); ctx.fill();
+  // red wing tips
+  ctx.fillStyle = "#d83a3a";
+  ctx.beginPath(); ctx.moveTo(-31, 30); ctx.lineTo(-27, 33); ctx.lineTo(-22, 35); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(31, 30); ctx.lineTo(27, 33); ctx.lineTo(22, 35); ctx.closePath(); ctx.fill();
+  // fuselage
+  ctx.fillStyle = "#d8dfeb";
+  ctx.beginPath();
+  ctx.moveTo(0, -36); ctx.lineTo(6, -8); ctx.lineTo(6, 28); ctx.lineTo(0, 30); ctx.lineTo(-6, 28); ctx.lineTo(-6, -8);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "rgba(0,0,0,0.13)";
+  ctx.beginPath(); ctx.moveTo(0, -36); ctx.lineTo(6, -8); ctx.lineTo(6, 28); ctx.lineTo(0, 30); ctx.closePath(); ctx.fill();
+  // air intakes
+  ctx.fillStyle = "#222838";
+  ctx.fillRect(-9, -2, 3, 11); ctx.fillRect(6, -2, 3, 11);
+  // cockpit canopy
+  ctx.fillStyle = "#6fd0ff";
+  ctx.beginPath(); ctx.ellipse(0, -14, 3.5, 8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#e8f8ff";
+  ctx.fillRect(-2, -18, 1.5, 5);
+  // engine nozzle
+  ctx.fillStyle = "#333a4c";
+  ctx.fillRect(-4, 27, 8, 4);
+  ctx.restore();
+}
+
+// ------------------------------------------------------------ drawing
+function drawBackground(sp) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#080c22"); g.addColorStop(1, "#1c2a66");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (const s of stars) {
+    s.y += sp * 0.4 + s.s;
+    if (s.y > H) { s.y = 0; s.x = Math.random() * W; }
+    ctx.fillStyle = "#c8d2ff";
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.s * 0.6, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function drawWorld() {
+  drawBackground(speed);
+  for (const c of coins) {
+    ctx.fillStyle = "#ffbe00";
+    ctx.beginPath(); ctx.arc(c[0], c[1], 12, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffe65a"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#fff5aa";
+    ctx.beginPath(); ctx.arc(c[0], c[1], 5, 0, Math.PI * 2); ctx.fill();
+  }
+  blocks.slice().sort((a, b) => a.y - b.y).forEach(b => b.draw());
+  if (state !== "over") drawJet();
+}
+function drawParticles() {
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy; p.life--;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(1, p.life / 12), 0, Math.PI * 2); ctx.fill();
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+function drawHUD() {
+  const rec = records[level.name];
+  txt(`Score ${score()}`, 12, 22, 18, "#fff", "left");
+  txt(`Time ${fmt(elapsed())}`, 12, 46, 18, "#fff", "left");
+  txt(`Coins ${coinCount}`, 12, 70, 18, "#ffd23c", "left");
+  txt(level.name, W - 60, 22, 18, "#82dcff", "right");
+  txt(`Best ${Math.max(rec.score, score())}`, W - 60, 46, 14, "#ccc", "right");
+  txt(`Best time ${fmt(Math.max(rec.time, elapsed()))}`, W - 60, 66, 14, "#ccc", "right");
+  // pause button
+  ctx.fillStyle = "rgba(255,255,255,0.18)";
+  ctx.fillRect(PAUSE_BTN.x, PAUSE_BTN.y, PAUSE_BTN.w, PAUSE_BTN.h);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(PAUSE_BTN.x + 11, PAUSE_BTN.y + 9, 5, 20);
+  ctx.fillRect(PAUSE_BTN.x + 22, PAUSE_BTN.y + 9, 5, 20);
+  // touch zone hints
+  txt("BRAKE", W * 0.25, H - 28, 16, "rgba(255,255,255,0.55)");
+  txt("BOOST", W * 0.75, H - 28, 16, "rgba(255,255,255,0.55)");
+}
+
+// ------------------------------------------------------------ update
+function update() {
+  frames++;
+  const el = elapsed();
+  const base = level.speed + Math.min(el * level.ramp, 10);
+
+  const left = keys.ArrowLeft || keys.KeyA;
+  const right = keys.ArrowRight || keys.KeyD;
+  const up = keys.ArrowUp || keys.KeyW || touch.boost;
+  const down = keys.ArrowDown || keys.KeyS || touch.brake;
+
+  boosting = !!up;
+  let sp = base;
+  if (up) sp += 3;
+  if (down) sp = Math.max(3, sp - 2.5);
+  speed = sp;
+
+  const maxSteer = 7 + base * 0.25;
+  let target = 0;
+  if (left) target = -maxSteer;
+  if (right) target = maxSteer;
+  if (touch.steer !== null) {
+    target = Math.max(-maxSteer * 1.3, Math.min(maxSteer * 1.3, (touch.steer - jetX) * 0.3));
+  }
+  jetVX += (target - jetVX) * 0.22;
+  jetX = Math.max(30, Math.min(W - 30, jetX + jetVX));
+  distance += sp;
+
+  if (engGain && AC) {
+    engGain.gain.setTargetAtTime(muted ? 0 : Math.min(0.12, 0.04 + sp * 0.006), AC.currentTime, 0.1);
+  }
+
+  // spawn blocks: denser and faster over time
+  const interval = Math.max(10, Math.floor(level.spawn * (1 - Math.min(0.68, el / 150))));
+  if (frames % interval === 0) {
+    blocks.push(new Block(el));
+    if (Math.random() < Math.min(0.7, el / 90)) blocks.push(new Block(el));
+  }
+  // coins
+  if (frames % 75 === 0) {
+    for (let t = 0; t < 6; t++) {
+      const cx = 30 + Math.random() * (W - 60);
+      if (!blocks.some(b => Math.abs(b.x - cx) < b.w / 2 + 30 && b.y < 60)) {
+        coins.push([cx, -20]);
+        break;
+      }
+    }
+  }
+
+  for (const b of blocks) b.update(sp);
+  blocks = blocks.filter(b => b.y < H + 200);
+  for (const c of coins) c[1] += sp;
+  coins = coins.filter(c => c[1] < H + 30);
+
+  // block collision -> crash and restart
+  const jb = { l: jetX - 14, r: jetX + 14, t: jetY - 26, b: jetY + 26 };
+  for (const b of blocks) {
+    const bb = b.box();
+    if (bb.l < jb.r && bb.r > jb.l && bb.t < jb.b && bb.b > jb.t) {
+      crash();
+      return;
+    }
+  }
+
+  // coin pickup
+  coins = coins.filter(c => {
+    if ((c[0] - jetX) ** 2 + (c[1] - jetY) ** 2 < 32 * 32) {
+      coinCount++; sfxCoin(); return false;
+    }
+    return true;
+  });
+}
+
+function crash() {
+  const rec = records[level.name];
+  if (score() > rec.score) { rec.score = score(); newScore = true; }
+  if (elapsed() > rec.time) { rec.time = Math.round(elapsed() * 10) / 10; newTime = true; }
+  saveRecords();
+  sfxCrash();
+  if (engGain && AC) engGain.gain.setTargetAtTime(0, AC.currentTime, 0.05);
+  for (let i = 0; i < 70; i++) {
+    const a = Math.random() * Math.PI * 2, v = 1 + Math.random() * 8;
+    particles.push({ x: jetX, y: jetY, vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+                     life: 25 + Math.floor(Math.random() * 35),
+                     color: pick(["#ffc83c", "#ff781e", "#c8c8d2"]) });
+  }
+  state = "over"; overTimer = 0;
+}
+
+// ------------------------------------------------------------ screens
+function drawMenu() {
+  drawBackground(2);
+  txt("SKY JET RACE", W / 2, 100, 40, "#00d2ff");
+  txt("ENDLESS", W / 2, 140, 18, "#ffd23c");
+  LEVEL_BTNS.forEach((r, i) => btn(LEVELS[i].name, r, i === menuIndex));
+  btn(`Sound: ${muted ? "Off" : "On"}`, SOUND_BTN, false);
+  const rec = records[LEVELS[menuIndex].name];
+  txt(`High score: ${rec.score}`, W / 2, 530, 18, "#fff");
+  txt(`Longest flight: ${fmt(rec.time)}`, W / 2, 556, 18, "#fff");
+  txt("Drag to steer. Right corner = boost", W / 2, 606, 14, "#aab4cc");
+  txt("Left corner = brake. Avoid blocks, grab coins!", W / 2, 630, 14, "#aab4cc");
+  txt("Hit a block and you restart from the beginning", W / 2, 654, 14, "#aab4cc");
+}
+function veil() {
+  ctx.fillStyle = "rgba(0,0,0,0.6)";
+  ctx.fillRect(0, 0, W, H);
+}
+function drawPaused() {
+  drawWorld(); drawHUD(); veil();
+  txt("PAUSED", W / 2, 250, 40, "#fff");
+  btn("Resume", RESUME_BTN, true);
+  btn("Menu", PMENU_BTN, false);
+}
+function drawOver() {
+  drawWorld(); drawParticles(); veil();
+  const rec = records[level.name];
+  txt("CRASHED!", W / 2, 170, 40, "#ff5050");
+  txt(`Score: ${score()}`, W / 2, 230, 20, "#fff");
+  txt(`Time: ${fmt(elapsed())}`, W / 2, 258, 20, "#fff");
+  txt(`Coins: ${coinCount}`, W / 2, 286, 20, "#ffd23c");
+  txt(newScore ? "NEW HIGH SCORE!" : `Best score: ${rec.score}`, W / 2, 330, 18,
+      newScore ? "#78ff96" : "#ccc");
+  txt(newTime ? "NEW LONGEST FLIGHT!" : `Best time: ${fmt(rec.time)}`, W / 2, 358, 18,
+      newTime ? "#78ff96" : "#ccc");
+  btn("Retry", RETRY_BTN, true);
+  btn("Menu", OMENU_BTN, false);
+}
+
+// ------------------------------------------------------------ main loop
+let menuIndex2 = 0;
+function frame() {
+  requestAnimationFrame(frame);
+  readTouch();
+  if (state === "menu") {
+    drawMenu();
+  } else if (state === "playing") {
+    update();
+    if (state === "playing") {
+      drawWorld();
+      drawHUD();
+    }
+  } else if (state === "paused") {
+    drawPaused();
+  } else if (state === "over") {
+    overTimer++;
+    drawOver();
+  }
+}
+let menuIndexCompat = 0;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
